@@ -709,12 +709,20 @@ header p{color:#fff}
  const pause = reel.querySelector('button');
  const published = [["SENAMHI", "Aviso 544 · PRECIPITACIONES EN LA COSTA NORTE Y CENTRO Y LA SIERRA · 30/12/2026 al 01/01/2027", "https://observatorio.senamhi.gob.pe/avisos/avisos-meteorologicos/29523"], ["SENAMHI", "Aviso 543 · LLUVIA EN LA SELVA (EXTENSIÓN DEL AVISO 538) · 29/12/2026 al 01/01/2027", "https://observatorio.senamhi.gob.pe/avisos/avisos-meteorologicos/29522"], ["SENAMHI", "Aviso 542 · PRECIPITACIONES EN LA COSTA SUR · 29/12/2026 al 31/12/2026", "https://observatorio.senamhi.gob.pe/avisos/avisos-meteorologicos/29502"]];
  const headlines = [["INDECI", "Piura: entrega de alimentos a familias afectadas por lluvias en Tambogrande", "https://www.gob.pe/institucion/indeci/noticias/1492603-indeci-entrego-donaciones-alimentarias-a-familias-afectadas-por-lluvias-intensas-en-tambogrande-piura"], ["COEN", "Lluvias en la selva del 29 de diciembre al 1 de enero", "https://x.com/COENPeru/status/2137726513378197778"], ["SUTRAN", "Información para empresas de transporte sobre la ruta alterna a Arequipa", "https://www.gob.pe/institucion/sutran/noticias/1492722-sutran-empresas-de-transporte-pueden-usar-ruta-alterna-a-arequipa-con-normalidad"], ["SUTRAN", "Consulta en línea el estado de las carreteras nacionales", "https://alertasviales.sutran.gob.pe/"]];
- let pending = null;
+ const hourly = 60 * 60 * 1000;
+ const live = { warnings: published, indeci: headlines.slice(0,1), sutran: headlines.slice(2,3) };
+ const officialLinks = [
+   ['COEN', 'Consultar publicaciones oficiales en X', 'https://x.com/COENPeru'],
+   headlines[3]
+ ];
+ let pending = false;
+ let running = false;
+ let lastAttempt = 0;
 
- function show(warnings) {
+ function show() {
    const list = document.createElement('div');
    list.className = 'faro-news-list';
-   for (const [source, headline, url] of [...warnings, ...headlines]) {
+   for (const [source, headline, url] of [...live.warnings, ...live.indeci, ...live.sutran, ...officialLinks]) {
      const link = document.createElement('a');
      link.href = url;
      link.target = '_blank';
@@ -731,30 +739,63 @@ header p{color:#fff}
    track.style.setProperty('--news-duration', Math.max(24, list.scrollWidth / 48) + 's');
  }
 
- async function update() {
-   try {
+ async function fetchWarnings() {
      const response = await fetch('https://servicios.senamhi.gob.pe/api/risks/weather-warnings', {cache:'no-store', signal:AbortSignal.timeout(12000)});
-     if (!response.ok) return;
+     if (!response.ok) throw new Error('SENAMHI');
      const {data} = await response.json();
-     if (!Array.isArray(data)) return;
+     if (!Array.isArray(data)) throw new Error('Avisos inválidos');
      const warnings = data.filter(item => !item.cancelled && ['Vigente','Emitido'].includes(item.status)
        && Number.isInteger(item.id) && Number.isInteger(item.number)
        && [item.title,item.startDate,item.endDate].every(text => typeof text === 'string'));
      warnings.sort((a,b) => b.year - a.year || b.number - a.number);
-     const items = warnings.slice(0,3).map(item => ['SENAMHI',
+     return warnings.slice(0,3).map(item => ['SENAMHI',
        'Aviso ' + item.number + ' · ' + item.title + ' · ' + item.startDate.slice(0,10) + ' al ' + item.endDate.slice(0,10),
        'https://observatorio.senamhi.gob.pe/avisos/avisos-meteorologicos/' + item.id]);
-     if (reel.matches(':hover,:focus-within,[data-paused]')) pending = items;
-     else show(items);
-   } catch {
-     // Keep the last available headlines when the service cannot be reached.
+ }
+
+ async function fetchNews(agency) {
+   const feed = new URL('https://www.gob.pe/busquedas.rss');
+   feed.search = new URLSearchParams({'contenido[]':'noticias', institucion:agency, sort_by:'recent'});
+   const relay = new URL('https://api.rss2json.com/v1/api.json');
+   relay.searchParams.set('rss_url', feed.href);
+   const response = await fetch(relay, {cache:'no-store', signal:AbortSignal.timeout(15000)});
+   if (!response.ok) throw new Error(agency);
+   const {status, items} = await response.json();
+   if (status !== 'ok' || !Array.isArray(items)) throw new Error(agency);
+   const relevant = /lluv|precipitaci|inund|huaico|desliz|crecida|emergencia|fenómeno|tránsito|carretera|ruta|v[ií]a/i;
+   return items.flatMap(item => {
+     if (typeof item.title !== 'string' || !relevant.test(item.title)) return [];
+     let link;
+     try { link = new URL(item.link); } catch { return []; }
+     if (link.origin !== 'https://www.gob.pe' || !link.pathname.startsWith('/institucion/' + agency + '/noticias/')) return [];
+     const source = agency === 'indeci' && /\bCOEN\b/i.test(item.title) ? 'COEN · INDECI' : agency.toUpperCase();
+     return [[source, item.title, link.href]];
+   }).slice(0, 3);
+ }
+
+ async function update() {
+   if (running) return;
+   running = true;
+   lastAttempt = Date.now();
+   try {
+     const sources = ['warnings', 'indeci', 'sutran'];
+     const results = await Promise.allSettled([fetchWarnings(), fetchNews('indeci'), fetchNews('sutran')]);
+     results.forEach((result, index) => {
+       if (result.status === 'fulfilled') live[sources[index]] = result.value;
+     });
+     if (results.some(result => result.status === 'fulfilled')) {
+       pending = true;
+       flush();
+     }
+   } finally {
+     running = false;
    }
  }
 
  function flush() {
    if (pending && !reel.matches(':hover,:focus-within,[data-paused]')) {
-     show(pending);
-     pending = null;
+     show();
+     pending = false;
    }
  }
 
@@ -766,9 +807,12 @@ header p{color:#fff}
  });
  reel.addEventListener('mouseleave', flush);
  reel.addEventListener('focusout', () => requestAnimationFrame(flush));
- show(published);
+ show();
  update();
- setInterval(() => { if (!document.hidden) update(); }, 15 * 60 * 1000);
+ setInterval(() => { if (!document.hidden && Date.now() - lastAttempt >= hourly) update(); }, hourly);
+ document.addEventListener('visibilitychange', () => {
+   if (!document.hidden && Date.now() - lastAttempt >= hourly) update();
+ });
 })();
 </script>
 <style>
@@ -782,12 +826,33 @@ header p{color:#fff}
 <section class="fen-urgent" aria-label="Avisos FEN de última hora">
 <button id="fen-urgent-button" type="button" aria-controls="fen-urgent-panel" aria-expanded="false">Última hora · FEN</button>
 <span id="fen-urgent-status" role="status">Consultando SENAMHI…</span>
+<button id="fen-telematica-open" type="button" aria-haspopup="dialog" aria-controls="fen-telematica-dialog" style="margin-inline-start:auto;background:#07547c;color:white;border-color:#07547c">Juntos ante el FEN</button>
 <div id="fen-urgent-panel" class="fen-urgent-panel" hidden>
 <p>Avisos de SENAMHI sobre lluvias, crecidas y otros peligros asociados, emitidos en las últimas seis horas. El color rojo indica una publicación reciente.</p>
 <ul id="fen-urgent-list"></ul>
 <p><a href="https://x.com/COENPeru" target="_blank" rel="noopener noreferrer">Consultar publicaciones del COEN en X</a></p>
 </div>
 </section>
+<dialog id="fen-telematica-dialog" aria-labelledby="fen-telematica-title" style="width:min(1200px,96vw);max-width:96vw;max-height:94vh;border:1px solid #a8bac6;border-radius:8px;padding:12px;color:#17364a">
+ <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;margin-bottom:8px">
+  <strong id="fen-telematica-title" style="margin-inline-end:auto">Juntos ante el FEN · Telemática</strong>
+  <a id="fen-telematica-link" href="https://sp.telematica.com.pe/arcgis/FEN/index.html" target="_blank" rel="noopener noreferrer">Abrir en otra pestaña</a>
+  <form method="dialog" style="margin:0"><button type="submit">Cerrar</button></form>
+ </div>
+ <iframe id="fen-telematica-frame" title="Visor Juntos ante el FEN de Telemática" allowfullscreen style="display:block;width:100%;height:76vh;border:1px solid #c5d9e6;border-radius:5px"></iframe>
+</dialog>
+<script>
+(() => {
+ const dialog = document.getElementById('fen-telematica-dialog');
+ const frame = document.getElementById('fen-telematica-frame');
+ const link = document.getElementById('fen-telematica-link');
+ document.getElementById('fen-telematica-open').addEventListener('click', () => {
+  if (!frame.hasAttribute('src')) frame.src = link.href;
+  dialog.showModal();
+ });
+})();
+</script>
+
 <script>
 (() => {
  const button = document.getElementById('fen-urgent-button');
